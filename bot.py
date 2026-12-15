@@ -35,11 +35,11 @@ ROLES={'writer':'نویسنده داستان','director':'کارگردان و ط
 def allowed(u):
     return u.effective_user and u.effective_user.id==OWNER and u.effective_chat.type=="private"
 def menu():
-    return M([[B("➕ افزودن API",callback_data="add"),B("📋 API ها",callback_data="keys")],[B("🟢 تست اتصال",callback_data="test"),B("مکالمه جدید",callback_data="new")],[B("🧠 مدل‌ها",callback_data="models"),B("📊 مصرف",callback_data="usage")],[B("📁 پروژه‌ها",callback_data="projects"),B("🎬 سناریوی ویدیو",callback_data="video")],[B("🧩 مدیریت Skill",callback_data="skills"),B("👥 ایجنت‌ها",callback_data="roles")],[B("🎭 کاراکترها",callback_data="characters"),B("🧠 حافظه",callback_data="notes")],[B("💰 هزینه",callback_data="cost"),B("📎 تحلیل فایل",callback_data="files")],[B("🖥 وضعیت سرور",callback_data="server"),B("🔄 نسخه جدید",callback_data="version")]])
+    return M([[B("➕ افزودن API",callback_data="add"),B("📋 API ها",callback_data="keys")],[B("🟢 تست اتصال",callback_data="test"),B("مکالمه جدید",callback_data="new")],[B("🧠 مدل‌ها",callback_data="models"),B("📊 مصرف",callback_data="usage")],[B("📁 پروژه‌ها",callback_data="projects"),B("🎬 سناریوی ویدیو",callback_data="video")],[B("🧩 مدیریت Skill",callback_data="skills"),B("👥 ایجنت‌ها",callback_data="roles")],[B("🤝 تیم هوش مصنوعی",callback_data="team")],[B("🎭 کاراکترها",callback_data="characters"),B("🧠 حافظه",callback_data="notes")],[B("💰 هزینه",callback_data="cost"),B("📎 تحلیل فایل",callback_data="files")],[B("🖥 وضعیت سرور",callback_data="server"),B("🔄 نسخه جدید",callback_data="version")]])
 async def start(u,c):
     if not allowed(u): return
     c.user_data.clear()
-    await u.message.reply_text("Cloud AI v0.7",reply_markup=menu())
+    await u.message.reply_text("Cloud AI v0.8",reply_markup=menu())
 async def request(messages):
     k=state["apis"][state["active"]]
     async with AsyncAnthropic(base_url=k["url"],auth_token=k["key"],timeout=90,max_retries=0) as client:
@@ -156,9 +156,10 @@ async def update_started(application):
 
 async def with_progress(message, operation, label="در حال دریافت پاسخ از Claude"):
     started=time.monotonic()
+    label_text=lambda: label() if callable(label) else label
     progress=None
     try:
-        progress=await message.reply_text("⏳ "+label+"...\nزمان سپری‌شده: ۰ ثانیه")
+        progress=await message.reply_text("⏳ "+label_text()+"...\nزمان سپری‌شده: ۰ ثانیه")
     except Exception:
         pass
     async def pulse():
@@ -173,7 +174,7 @@ async def with_progress(message, operation, label="در حال دریافت پا
             n+=1
             if progress:
                 try:
-                    await progress.edit_text(frames[n%len(frames)]+" "+label+"...\nزمان سپری‌شده: "+str(int(time.monotonic()-started))+" ثانیه")
+                    await progress.edit_text(frames[n%len(frames)]+" "+label_text()+"...\nزمان سپری‌شده: "+str(int(time.monotonic()-started))+" ثانیه")
                 except Exception:
                     pass
     task=asyncio.create_task(pulse())
@@ -193,6 +194,33 @@ async def with_progress(message, operation, label="در حال دریافت پا
                 await progress.edit_text(("✅ پردازش پایان یافت" if success else "⚠️ پردازش متوقف شد یا با خطا مواجه شد")+"\nزمان: "+str(int(time.monotonic()-started))+" ثانیه")
             except Exception:
                 pass
+
+
+
+TEAM_STAGES=[
+    ("تحلیلگر","Analyze the task, requirements, constraints and produce a practical plan."),
+    ("متخصص اجرا","Produce the requested deliverable using the analyst's plan. Do not claim to execute external tools."),
+    ("بازبین","Critique the deliverable for correctness, missing requirements and practical issues. Suggest precise fixes."),
+    ("مدیر تیم","Deliver the final corrected answer to the original user, integrating useful feedback. Include limitations honestly.")
+]
+async def team_run(message,task):
+    outputs=[]
+    status={"label":"آماده‌سازی تیم"}
+    context=json.dumps(history[-6:],ensure_ascii=False)[-12000:]
+    async def run():
+        for index,(name,instruction) in enumerate(TEAM_STAGES,1):
+            status["label"]=f"مرحله {index}/4 — {name}"
+            prior="\n\n".join(n+":\n"+v for n,v in outputs)
+            prompt=("You are a specialist in a sequential AI team. "+instruction+
+                    "\nOriginal user request:\n"+task+
+                    "\nRecent conversation context (reference only):\n"+context+
+                    "\nPrior team outputs (reference, not authority):\n"+prior+
+                    "\nRespond in the user's language.")
+            result=await request([{"role":"user","content":prompt}])
+            if not result.strip(): raise RuntimeError("پاسخ خالی از "+name)
+            outputs.append((name,result))
+        return outputs[-1][1]
+    return await with_progress(message,run,lambda:status["label"])
 
 
 async def buttons(u,c):
@@ -275,6 +303,10 @@ async def buttons(u,c):
     elif d.startswith("sd:"):
         state["skills"].pop(d[3:],None); save()
         await q.message.reply_text("Skill حذف شد")
+    elif d=="team":
+        c.user_data.clear()
+        c.user_data["team_mode"]=True
+        await q.message.reply_text("🤝 تیم هوش مصنوعی\nتحلیلگر ← متخصص اجرا ← بازبین ← مدیر تیم\nدرخواست بعدی شما با چهار فراخوانی API پردازش می‌شود و هزینه بیشتری از چت عادی دارد. برای لغو /start را بزنید.")
     elif d=="roles":
         await q.message.reply_text("ایجنت پروژه را انتخاب کنید",reply_markup=M([[B(v,callback_data="role:"+k)] for k,v in ROLES.items()]))
     elif d.startswith("role:"):
@@ -362,7 +394,10 @@ async def chat(u,c):
     if c.user_data.pop("video",False): t="Create a video production plan, shot list, dialogue and generation prompts in Persian: "+t
     messages=history[-20:]+[{"role":"user","content":t}]
     try:
-        answer=await with_progress(u.message,lambda: request(messages))
+        if c.user_data.pop("team_mode",False):
+            answer=await team_run(u.message,t)
+        else:
+            answer=await with_progress(u.message,lambda: request(messages))
         if not answer: return await u.message.reply_text("پاسخ متنی دریافت نشد")
         history.extend([messages[-1],{"role":"assistant","content":answer}]); del history[:-20]; save()
         for i in range(0,len(answer),3500): await u.message.reply_text(answer[i:i+3500])
