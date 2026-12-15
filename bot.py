@@ -39,7 +39,7 @@ def menu():
 async def start(u,c):
     if not allowed(u): return
     c.user_data.clear()
-    await u.message.reply_text("Cloud AI",reply_markup=menu())
+    await u.message.reply_text("Cloud AI v0.6",reply_markup=menu())
 async def request(messages):
     k=state["apis"][state["active"]]
     async with AsyncAnthropic(base_url=k["url"],auth_token=k["key"],timeout=90,max_retries=0) as client:
@@ -48,6 +48,111 @@ async def request(messages):
     state["usage"]["output"]+=r.usage.output_tokens
     save()
     return "\n".join(b.text for b in r.content if b.type=="text")
+
+# Owner-confirmed updates from the project's fixed upstream.
+import asyncio
+import time
+import sys
+UPDATE_REMOTE="https://github.com/ramin346/cloudait.git"
+REPO=Path(__file__).resolve().parent
+UPDATE_NOTICE=folder/"update-notice.json"
+
+async def git_cmd(*args):
+    env={**os.environ,"GIT_TERMINAL_PROMPT":"0"}
+    proc=await asyncio.create_subprocess_exec(
+        "/usr/bin/git","-c","core.hooksPath=/dev/null","-C",str(REPO),*args,
+        stdout=asyncio.subprocess.PIPE,stderr=asyncio.subprocess.PIPE,env=env)
+    try:
+        out,err=await asyncio.wait_for(proc.communicate(),timeout=75)
+    except asyncio.TimeoutError:
+        proc.kill()
+        await proc.communicate()
+        raise RuntimeError("زمان ارتباط با GitHub تمام شد")
+    if proc.returncode:
+        raise RuntimeError("عملیات Git ناموفق بود")
+    return out.decode("utf-8",errors="replace").strip()
+
+async def update_candidate():
+    if await git_cmd("status","--porcelain"):
+        raise RuntimeError("تغییرات محلی وجود دارد؛ نصب متوقف شد")
+    if await git_cmd("branch","--show-current")!="main":
+        raise RuntimeError("شاخه نصب باید main باشد")
+    old=await git_cmd("rev-parse","HEAD")
+    await git_cmd("fetch","--no-tags",UPDATE_REMOTE,"refs/heads/main")
+    new=await git_cmd("rev-parse","FETCH_HEAD")
+    if old==new: return old,new
+    try:
+        await git_cmd("merge-base","--is-ancestor",old,new)
+    except RuntimeError:
+        raise RuntimeError("تاریخچه نسخه جدید با نصب فعلی سازگار نیست")
+    return old,new
+
+async def update_menu(q,c):
+    c.user_data.pop("pending_update",None)
+    try:
+        old,new=await update_candidate()
+        if old==new:
+            return await q.message.reply_text("✅ آخرین نسخه نصب است: "+old[:8])
+        changes=await git_cmd("log","--format=%h %s","-12",old+".."+new)
+        c.user_data["pending_update"]=(old,new,time.monotonic())
+        await q.message.reply_text(
+            ("نسخه فعلی: "+old[:8]+"\nنسخه جدید: "+new[:8]+"\n\n"+changes)[:3500],
+            reply_markup=M([[B("⬇️ تأیید نصب",callback_data="update_install")],
+                            [B("لغو",callback_data="update_cancel")]]))
+    except (RuntimeError,OSError) as e:
+        await q.message.reply_text("بررسی ناموفق: "+str(e)[:400])
+
+async def install_update(q,c):
+    pending=c.user_data.pop("pending_update",None)
+    if not pending or time.monotonic()-pending[2]>600:
+        return await q.message.reply_text("ابتدا نسخه جدید را دوباره بررسی کنید.")
+    old,new,_=pending
+    try:
+        if await update_candidate()!=(old,new):
+            raise RuntimeError("نسخه تغییر کرده؛ دوباره بررسی کنید")
+        paths=(await git_cmd("diff","--name-only",old,new)).splitlines()
+        # Dependency and system changes require explicit maintenance outside the bot.
+        if any(not (p.endswith(".py") or p in ("README.md",".gitignore")) for p in paths):
+            raise RuntimeError("این نسخه نیاز به نصب دستی دارد (تغییر وابستگی یا فایل سیستمی)")
+        for p in paths:
+            if not p.endswith(".py"): continue
+            tree=await git_cmd("ls-tree",new,"--",p)
+            if not tree: continue
+            if not tree.startswith(("100644 blob ","100755 blob ")):
+                raise RuntimeError("نوع فایل نامعتبر")
+            source=await git_cmd("show",new+":"+p)
+            try: compile(source,p,"exec")
+            except SyntaxError: raise RuntimeError("خطای نحوی در "+p)
+        save()
+        backup=folder/"update-backup.json"
+        fd=os.open(backup,os.O_WRONLY|os.O_CREAT|os.O_TRUNC,0o600)
+        with os.fdopen(fd,"wb") as f: f.write(path.read_bytes())
+        fd=os.open(UPDATE_NOTICE,os.O_WRONLY|os.O_CREAT|os.O_TRUNC,0o600)
+        with os.fdopen(fd,"w") as f: json.dump({"old":old,"new":new},f)
+        try:
+            await git_cmd("merge","--ff-only","--no-edit",new)
+        except Exception:
+            UPDATE_NOTICE.unlink(missing_ok=True)
+            raise
+    except (RuntimeError,OSError) as e:
+        return await q.message.reply_text("نصب انجام نشد: "+str(e)[:500])
+    try:
+        await q.message.reply_text("نسخه نصب شد؛ ربات برای راه‌اندازی مجدد بسته می‌شود.")
+    finally:
+        c.application.stop_running()
+
+async def update_started(application):
+    if not UPDATE_NOTICE.exists(): return
+    try:
+        notice=json.loads(UPDATE_NOTICE.read_text())
+        current=await git_cmd("rev-parse","HEAD")
+        if current==notice["new"]:
+            await application.bot.send_message(OWNER,"✅ نسخه جدید اجرا شد: "+current[:8],reply_markup=menu())
+            UPDATE_NOTICE.unlink(missing_ok=True)
+    except Exception:
+        pass
+
+
 async def buttons(u,c):
     if not allowed(u): return
     q=u.callback_query
@@ -149,7 +254,12 @@ async def buttons(u,c):
         estimate=(rates["input"]*usage["input"]+rates["output"]*usage["output"])/1000000
         await q.message.reply_text("برآورد هزینه با نرخ فعلی: $"+str(round(estimate,4))+"\nنرخ ورودی و خروجی به دلار برای یک میلیون توکن: "+str(rates)+"\nبرای تنظیم: /rates 3 15\nاین برآورد است نه صورتحساب سرویس.")
     elif d=="version":
-        await q.message.reply_text("نسخه 0.5 — نصب نسخه جدید فعلا از SSH انجام می‌شود. مخزن: https://github.com/ramin346/cloudait")
+        await update_menu(q,c)
+    elif d=="update_install":
+        await install_update(q,c)
+    elif d=="update_cancel":
+        c.user_data.pop("pending_update",None)
+        await q.message.reply_text("نصب لغو شد")
     elif d=="test":
         try:
             await request([{"role":"user","content":"Reply OK"}])
@@ -276,7 +386,7 @@ async def analyze_file(u,c):
         for i in range(0,len(answer),3500): await msg.reply_text(answer[i:i+3500])
     except Exception as e:
         await msg.reply_text("خطای تحلیل فایل: "+type(e).__name__)
-app=Application.builder().token(TOKEN).build()
+app=Application.builder().token(TOKEN).post_init(update_started).build()
 app.add_handler(CommandHandler("start",start))
 app.add_handler(CommandHandler("project",project))
 app.add_handler(CommandHandler("rates",rates))
