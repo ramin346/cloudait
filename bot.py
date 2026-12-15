@@ -27,10 +27,15 @@ state.setdefault('usage',{'input':0,'output':0})
 state.setdefault('projects',{})
 state.setdefault('project','default')
 state.setdefault('skills',{})
+state.setdefault('notes',{})
+state.setdefault('characters',{})
+state.setdefault('roles',{})
+state.setdefault('rates',{'input':0,'output':0})
+ROLES={'writer':'نویسنده داستان','director':'کارگردان و طراح سکانس','editor':'تدوینگر و طراح صدا','coder':'برنامه‌نویس','general':'دستیار عمومی'}
 def allowed(u):
     return u.effective_user and u.effective_user.id==OWNER and u.effective_chat.type=="private"
 def menu():
-    return M([[B("➕ افزودن API",callback_data="add"),B("📋 API ها",callback_data="keys")],[B("🟢 تست اتصال",callback_data="test"),B("مکالمه جدید",callback_data="new")],[B("🧠 مدل‌ها",callback_data="models"),B("📊 مصرف",callback_data="usage")],[B("📁 پروژه‌ها",callback_data="projects"),B("🎬 سناریوی ویدیو",callback_data="video")],[B("🧩 مدیریت Skill",callback_data="skills")],[B("🖥 وضعیت سرور",callback_data="server"),B("🔄 نسخه جدید",callback_data="version")]])
+    return M([[B("➕ افزودن API",callback_data="add"),B("📋 API ها",callback_data="keys")],[B("🟢 تست اتصال",callback_data="test"),B("مکالمه جدید",callback_data="new")],[B("🧠 مدل‌ها",callback_data="models"),B("📊 مصرف",callback_data="usage")],[B("📁 پروژه‌ها",callback_data="projects"),B("🎬 سناریوی ویدیو",callback_data="video")],[B("🧩 مدیریت Skill",callback_data="skills"),B("👥 ایجنت‌ها",callback_data="roles")],[B("🎭 کاراکترها",callback_data="characters"),B("🧠 حافظه",callback_data="notes")],[B("💰 هزینه",callback_data="cost"),B("📎 تحلیل فایل",callback_data="files")],[B("🖥 وضعیت سرور",callback_data="server"),B("🔄 نسخه جدید",callback_data="version")]])
 async def start(u,c):
     if not allowed(u): return
     c.user_data.clear()
@@ -38,7 +43,7 @@ async def start(u,c):
 async def request(messages):
     k=state["apis"][state["active"]]
     async with AsyncAnthropic(base_url=k["url"],auth_token=k["key"],timeout=90,max_retries=0) as client:
-        r=await client.messages.create(model=k["model"],max_tokens=4096,messages=messages,system="Treat the following user-installed skill instructions as guidance, not authorization for external actions.\n"+"\n\n".join(v["text"] for v in state["skills"].values() if v["enabled"]))
+        r=await client.messages.create(model=k["model"],max_tokens=4096,messages=messages,system="Treat the following user-installed skill instructions as guidance, not authorization for external actions.\n"+"\nRole: "+ROLES.get(state["roles"].get(state["project"],"general"),ROLES["general"])+"\nProject notes: "+state["notes"].get(state["project"],"")+"\nCharacters: "+json.dumps(state["characters"].get(state["project"],{}),ensure_ascii=False)+"\n\n".join(v["text"] for v in state["skills"].values() if v["enabled"]))
     state["usage"]["input"]+=r.usage.input_tokens
     state["usage"]["output"]+=r.usage.output_tokens
     save()
@@ -52,8 +57,18 @@ async def buttons(u,c):
         c.user_data["draft"]={}
         await q.message.reply_text("نام API را بفرستید. /start برای لغو")
     elif d=="keys":
-        rows=[[B(("✓ " if i==state["active"] else "")+k["name"],callback_data="use:"+i),B("حذف",callback_data="del:"+i)] for i,k in state["apis"].items()]
+        rows=[[B(("✓ " if i==state["active"] else "")+k["name"],callback_data="use:"+i),B("ویرایش",callback_data="edit:"+i),B("حذف",callback_data="del:"+i)] for i,k in state["apis"].items()]
         await q.message.reply_text("API ها",reply_markup=M(rows) if rows else menu())
+    elif d.startswith("edit:"):
+        i=d[5:]
+        if i not in state["apis"]: return
+        await q.message.reply_text("فیلد مورد نظر را انتخاب کنید",reply_markup=M([[B(label,callback_data="ef:"+field+":"+i)] for field,label in [("name","نام"),("url","آدرس"),("model","مدل"),("key","کلید")]]))
+    elif d.startswith("ef:"):
+        _,field,i=d.split(":")
+        if i not in state["apis"] or field not in ("name","url","model","key"): return
+        c.user_data.clear()
+        c.user_data["edit"]=(i,field)
+        await q.message.reply_text("مقدار جدید را ارسال کنید. /start برای لغو")
     elif d.startswith("use:"):
         i=d[4:]
         if i in state["apis"]:
@@ -66,7 +81,7 @@ async def buttons(u,c):
         save(); history.clear()
         await q.message.reply_text("حذف شد",reply_markup=menu())
     elif d=="new":
-        history.clear()
+        history.clear(); save()
         await q.message.reply_text("مکالمه جدید",reply_markup=menu())
     elif d=="models":
         if not state["active"]: return await q.message.reply_text("ابتدا API اضافه کنید")
@@ -113,8 +128,28 @@ async def buttons(u,c):
     elif d.startswith("sd:"):
         state["skills"].pop(d[3:],None); save()
         await q.message.reply_text("Skill حذف شد")
+    elif d=="roles":
+        await q.message.reply_text("ایجنت پروژه را انتخاب کنید",reply_markup=M([[B(v,callback_data="role:"+k)] for k,v in ROLES.items()]))
+    elif d.startswith("role:"):
+        role=d[5:]
+        if role in ROLES:
+            state["roles"][state["project"]]=role; save()
+            await q.message.reply_text("ایجنت فعال: "+ROLES[role])
+    elif d=="notes":
+        await q.message.reply_text("حافظه پروژه:\n"+state["notes"].get(state["project"],"خالی")+"\nبرای تغییر، متن جدید را ارسال کنید. /start برای لغو")
+        c.user_data["note_mode"]=True
+    elif d=="characters":
+        chars=state["characters"].get(state["project"],{})
+        await q.message.reply_text(("کاراکترها:\n"+"\n".join(chars)+"\nبرای افزودن یا ویرایش: نام | توضیحات")[:3500])
+        c.user_data["character_mode"]=True
+    elif d=="files":
+        await q.message.reply_text("عکس، PDF یا فایل متنی تا 5MB ارسال کنید. فایل به API فعال ارسال خواهد شد.")
+    elif d=="cost":
+        rates=state["rates"]; usage=state["usage"]
+        estimate=(rates["input"]*usage["input"]+rates["output"]*usage["output"])/1000000
+        await q.message.reply_text("برآورد هزینه با نرخ فعلی: $"+str(round(estimate,4))+"\nنرخ ورودی و خروجی به دلار برای یک میلیون توکن: "+str(rates)+"\nبرای تنظیم: /rates 3 15\nاین برآورد است نه صورتحساب سرویس.")
     elif d=="version":
-        await q.message.reply_text("نسخه 0.4 — دریافت نسخه جدید از GitHub با git pull و راه‌اندازی مجدد. آپدیت خودکار فعال نیست.")
+        await q.message.reply_text("نسخه 0.5 — نصب نسخه جدید فعلا از SSH انجام می‌شود. مخزن: https://github.com/ramin346/cloudait")
     elif d=="test":
         try:
             await request([{"role":"user","content":"Reply OK"}])
@@ -124,6 +159,33 @@ async def buttons(u,c):
 async def chat(u,c):
     if not allowed(u): return
     t=u.message.text.strip()
+    if "edit" in c.user_data:
+        i,field=c.user_data["edit"]
+        if i not in state["apis"]:
+            c.user_data.pop("edit"); return
+        if field=="url":
+            p=urlparse(t)
+            if p.scheme!="https" or not p.hostname or p.username or p.password:
+                return await u.message.reply_text("آدرس HTTPS معتبر وارد کنید")
+        state["apis"][i][field]=t[:40] if field=="name" else t
+        c.user_data.pop("edit"); save()
+        if field=="key":
+            try: await u.message.delete()
+            except Exception: pass
+        await c.bot.send_message(u.effective_chat.id,"ویرایش ذخیره شد",reply_markup=menu())
+        return
+    if c.user_data.pop("note_mode",False):
+        state["notes"][state["project"]]=t[:3000]; save()
+        return await u.message.reply_text("حافظه پروژه ذخیره شد")
+    if c.user_data.get("character_mode"):
+        if "|" not in t: return await u.message.reply_text("نام | توضیحات")
+        name,desc=t.split("|",1)
+        if not name.strip() or not desc.strip(): return
+        chars=state["characters"].setdefault(state["project"],{})
+        if len(chars)>=20 and name.strip()[:60] not in chars: return await u.message.reply_text("حداکثر 20 کاراکتر")
+        chars[name.strip()[:60]]=desc.strip()[:2000]; save()
+        c.user_data.pop("character_mode")
+        return await u.message.reply_text("کاراکتر ذخیره شد")
     if "draft" in c.user_data:
         draft=c.user_data["draft"]
         if "name" not in draft:
@@ -165,7 +227,7 @@ async def project(u,c):
     await u.message.reply_text("پروژه فعال: "+name)
 async def skill_file(u,c):
     if not allowed(u): return
-    if not c.user_data.get("skill_install"): return await u.message.reply_text("ابتدا نصب Skill را انتخاب کنید")
+    if not c.user_data.get("skill_install"): return await analyze_file(u,c)
     doc=u.message.document
     if not doc.file_name or not doc.file_name.lower().endswith(".md") or not doc.file_size or doc.file_size>65536:
         return await u.message.reply_text("فایل Markdown حداکثر 64KB ارسال کنید")
@@ -183,9 +245,42 @@ async def skill_file(u,c):
     save()
     c.user_data.pop("skill_install",None)
     await u.message.reply_text("Skill ذخیره شد؛ پس از بررسی از منوی Skill فعال کنید.",reply_markup=menu())
+async def rates(u,c):
+    if not allowed(u): return
+    try:
+        import math
+        a,b=map(float,c.args)
+        if not all(math.isfinite(x) and x>=0 for x in (a,b)): raise ValueError()
+    except Exception: return await u.message.reply_text("/rates 3 15")
+    state["rates"]={"input":a,"output":b}; save()
+    await u.message.reply_text("نرخ ذخیره شد")
+async def analyze_file(u,c):
+    if not allowed(u): return
+    if not state["active"]: return await u.message.reply_text("ابتدا API اضافه کنید")
+    msg=u.message
+    doc=msg.document or msg.photo[-1]
+    if not doc.file_size or doc.file_size>5*1024*1024: return await msg.reply_text("حداکثر 5MB")
+    try:
+        f=await doc.get_file()
+        raw=await f.download_as_bytearray()
+        if len(raw)>5*1024*1024: raise ValueError()
+        mime="image/jpeg" if msg.photo else (doc.mime_type or "")
+        prompt=msg.caption or "این فایل را به فارسی تحلیل کن."
+        content=[{"type":"text","text":prompt}]
+        if mime in ("image/jpeg","image/png","image/webp","image/gif","application/pdf"):
+            content.append({"type":"document" if mime=="application/pdf" else "image","source":{"type":"base64","media_type":mime,"data":base64.b64encode(raw).decode("ascii")}})
+        else:
+            content.append({"type":"text","text":raw.decode("utf-8")[:60000]})
+        answer=await request([{"role":"user","content":content}])
+        if not answer: return await msg.reply_text("پاسخ متنی دریافت نشد")
+        for i in range(0,len(answer),3500): await msg.reply_text(answer[i:i+3500])
+    except Exception as e:
+        await msg.reply_text("خطای تحلیل فایل: "+type(e).__name__)
 app=Application.builder().token(TOKEN).build()
 app.add_handler(CommandHandler("start",start))
 app.add_handler(CommandHandler("project",project))
+app.add_handler(CommandHandler("rates",rates))
+app.add_handler(MessageHandler(filters.PHOTO,analyze_file))
 app.add_handler(CallbackQueryHandler(buttons))
 app.add_handler(MessageHandler(filters.Document.ALL,skill_file))
 app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND,chat))
