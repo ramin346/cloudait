@@ -39,7 +39,7 @@ def menu():
 async def start(u,c):
     if not allowed(u): return
     c.user_data.clear()
-    await u.message.reply_text("Cloud AI v0.6",reply_markup=menu())
+    await u.message.reply_text("Cloud AI v0.7",reply_markup=menu())
 async def request(messages):
     k=state["apis"][state["active"]]
     async with AsyncAnthropic(base_url=k["url"],auth_token=k["key"],timeout=90,max_retries=0) as client:
@@ -153,6 +153,48 @@ async def update_started(application):
         pass
 
 
+
+async def with_progress(message, operation, label="در حال دریافت پاسخ از Claude"):
+    started=time.monotonic()
+    progress=None
+    try:
+        progress=await message.reply_text("⏳ "+label+"...\nزمان سپری‌شده: ۰ ثانیه")
+    except Exception:
+        pass
+    async def pulse():
+        frames=["◐","◓","◑","◒"]
+        n=0
+        while True:
+            try:
+                await message.get_bot().send_chat_action(chat_id=message.chat_id,action="typing")
+            except Exception:
+                pass
+            await asyncio.sleep(4)
+            n+=1
+            if progress:
+                try:
+                    await progress.edit_text(frames[n%len(frames)]+" "+label+"...\nزمان سپری‌شده: "+str(int(time.monotonic()-started))+" ثانیه")
+                except Exception:
+                    pass
+    task=asyncio.create_task(pulse())
+    success=False
+    try:
+        result=await operation()
+        success=True
+        return result
+    finally:
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+        if progress:
+            try:
+                await progress.edit_text(("✅ پردازش پایان یافت" if success else "⚠️ پردازش متوقف شد یا با خطا مواجه شد")+"\nزمان: "+str(int(time.monotonic()-started))+" ثانیه")
+            except Exception:
+                pass
+
+
 async def buttons(u,c):
     if not allowed(u): return
     q=u.callback_query
@@ -254,7 +296,7 @@ async def buttons(u,c):
         estimate=(rates["input"]*usage["input"]+rates["output"]*usage["output"])/1000000
         await q.message.reply_text("برآورد هزینه با نرخ فعلی: $"+str(round(estimate,4))+"\nنرخ ورودی و خروجی به دلار برای یک میلیون توکن: "+str(rates)+"\nبرای تنظیم: /rates 3 15\nاین برآورد است نه صورتحساب سرویس.")
     elif d=="version":
-        await update_menu(q,c)
+        await with_progress(q.message,lambda: update_menu(q,c),"در حال بررسی GitHub")
     elif d=="update_install":
         await install_update(q,c)
     elif d=="update_cancel":
@@ -262,7 +304,7 @@ async def buttons(u,c):
         await q.message.reply_text("نصب لغو شد")
     elif d=="test":
         try:
-            await request([{"role":"user","content":"Reply OK"}])
+            await with_progress(q.message,lambda: request([{"role":"user","content":"Reply OK"}]),"در حال تست اتصال")
             await q.message.reply_text("اتصال موفق")
         except Exception as e:
             await q.message.reply_text("خطای اتصال: "+type(e).__name__)
@@ -320,7 +362,7 @@ async def chat(u,c):
     if c.user_data.pop("video",False): t="Create a video production plan, shot list, dialogue and generation prompts in Persian: "+t
     messages=history[-20:]+[{"role":"user","content":t}]
     try:
-        answer=await request(messages)
+        answer=await with_progress(u.message,lambda: request(messages))
         if not answer: return await u.message.reply_text("پاسخ متنی دریافت نشد")
         history.extend([messages[-1],{"role":"assistant","content":answer}]); del history[:-20]; save()
         for i in range(0,len(answer),3500): await u.message.reply_text(answer[i:i+3500])
@@ -381,7 +423,7 @@ async def analyze_file(u,c):
             content.append({"type":"document" if mime=="application/pdf" else "image","source":{"type":"base64","media_type":mime,"data":base64.b64encode(raw).decode("ascii")}})
         else:
             content.append({"type":"text","text":raw.decode("utf-8")[:60000]})
-        answer=await request([{"role":"user","content":content}])
+        answer=await with_progress(msg,lambda: request([{"role":"user","content":content}]),"در حال تحلیل فایل توسط Claude")
         if not answer: return await msg.reply_text("پاسخ متنی دریافت نشد")
         for i in range(0,len(answer),3500): await msg.reply_text(answer[i:i+3500])
     except Exception as e:
