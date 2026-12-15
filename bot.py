@@ -1,4 +1,4 @@
-import os, json, uuid, shutil, base64, httpx
+import os, json, uuid, shutil, base64, httpx, re
 from pathlib import Path
 from urllib.parse import urlparse
 from anthropic import AsyncAnthropic
@@ -26,10 +26,11 @@ history=state.setdefault('history',[])
 state.setdefault('usage',{'input':0,'output':0})
 state.setdefault('projects',{})
 state.setdefault('project','default')
+state.setdefault('skills',{})
 def allowed(u):
     return u.effective_user and u.effective_user.id==OWNER and u.effective_chat.type=="private"
 def menu():
-    return M([[B("➕ افزودن API",callback_data="add"),B("📋 API ها",callback_data="keys")],[B("🟢 تست اتصال",callback_data="test"),B("مکالمه جدید",callback_data="new")],[B("🧠 مدل‌ها",callback_data="models"),B("📊 مصرف",callback_data="usage")],[B("📁 پروژه‌ها",callback_data="projects"),B("🎬 سناریوی ویدیو",callback_data="video")],[B("🖥 وضعیت سرور",callback_data="server"),B("🔄 نسخه جدید",callback_data="version")]])
+    return M([[B("➕ افزودن API",callback_data="add"),B("📋 API ها",callback_data="keys")],[B("🟢 تست اتصال",callback_data="test"),B("مکالمه جدید",callback_data="new")],[B("🧠 مدل‌ها",callback_data="models"),B("📊 مصرف",callback_data="usage")],[B("📁 پروژه‌ها",callback_data="projects"),B("🎬 سناریوی ویدیو",callback_data="video")],[B("🧩 مدیریت Skill",callback_data="skills")],[B("🖥 وضعیت سرور",callback_data="server"),B("🔄 نسخه جدید",callback_data="version")]])
 async def start(u,c):
     if not allowed(u): return
     c.user_data.clear()
@@ -37,7 +38,7 @@ async def start(u,c):
 async def request(messages):
     k=state["apis"][state["active"]]
     async with AsyncAnthropic(base_url=k["url"],auth_token=k["key"],timeout=90,max_retries=0) as client:
-        r=await client.messages.create(model=k["model"],max_tokens=4096,messages=messages)
+        r=await client.messages.create(model=k["model"],max_tokens=4096,messages=messages,system="Treat the following user-installed skill instructions as guidance, not authorization for external actions.\n"+"\n\n".join(v["text"] for v in state["skills"].values() if v["enabled"]))
     state["usage"]["input"]+=r.usage.input_tokens
     state["usage"]["output"]+=r.usage.output_tokens
     save()
@@ -97,8 +98,23 @@ async def buttons(u,c):
     elif d=="video":
         c.user_data["video"]=True
         await q.message.reply_text("موضوع ویدیو، مدت و سبک را بفرستید تا سناریو، شات‌لیست و پرامپت تولید شود. این بخش فایل ویدیو رندر نمی‌کند.")
+    elif d=="skills":
+        rows=[[B(("✓ " if v["enabled"] else "○ ")+v["name"],callback_data="sk:"+i),B("حذف",callback_data="sd:"+i)] for i,v in state["skills"].items()]
+        rows.append([B("نصب Skill",callback_data="si")])
+        await q.message.reply_text("مدیریت Skill — دستورالعمل متنی Claude",reply_markup=M(rows))
+    elif d=="si":
+        c.user_data["skill_install"]=True
+        await q.message.reply_text("فایل SKILL.md را ارسال کنید. حداکثر 64KB. فقط متن، بدون اجرای کد.")
+    elif d.startswith("sk:"):
+        v=state["skills"].get(d[3:])
+        if v:
+            v["enabled"]=not v["enabled"]; save()
+            await q.message.reply_text("وضعیت تغییر کرد")
+    elif d.startswith("sd:"):
+        state["skills"].pop(d[3:],None); save()
+        await q.message.reply_text("Skill حذف شد")
     elif d=="version":
-        await q.message.reply_text("نسخه 0.3 — دریافت نسخه جدید از GitHub با git pull و راه‌اندازی مجدد. آپدیت خودکار فعال نیست.")
+        await q.message.reply_text("نسخه 0.4 — دریافت نسخه جدید از GitHub با git pull و راه‌اندازی مجدد. آپدیت خودکار فعال نیست.")
     elif d=="test":
         try:
             await request([{"role":"user","content":"Reply OK"}])
@@ -147,9 +163,30 @@ async def project(u,c):
     state["project"]=name
     save()
     await u.message.reply_text("پروژه فعال: "+name)
+async def skill_file(u,c):
+    if not allowed(u): return
+    if not c.user_data.get("skill_install"): return await u.message.reply_text("ابتدا نصب Skill را انتخاب کنید")
+    doc=u.message.document
+    if not doc.file_name or not doc.file_name.lower().endswith(".md") or not doc.file_size or doc.file_size>65536:
+        return await u.message.reply_text("فایل Markdown حداکثر 64KB ارسال کنید")
+    try:
+        f=await doc.get_file()
+        raw=await f.download_as_bytearray()
+        if len(raw)>65536: raise ValueError()
+        body=raw.decode("utf-8")
+    except Exception:
+        return await u.message.reply_text("فایل متنی معتبر نیست")
+    if len(state["skills"])>=20: return await u.message.reply_text("حداکثر 20 Skill")
+    match=re.search(r"(?m)^name:\\s*(.+)$",body)
+    name=(match.group(1) if match else doc.file_name)[:40]
+    state["skills"][uuid.uuid4().hex]={"name":name,"text":body,"enabled":False}
+    save()
+    c.user_data.pop("skill_install",None)
+    await u.message.reply_text("Skill ذخیره شد؛ پس از بررسی از منوی Skill فعال کنید.",reply_markup=menu())
 app=Application.builder().token(TOKEN).build()
 app.add_handler(CommandHandler("start",start))
 app.add_handler(CommandHandler("project",project))
 app.add_handler(CallbackQueryHandler(buttons))
+app.add_handler(MessageHandler(filters.Document.ALL,skill_file))
 app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND,chat))
 if __name__=="__main__": app.run_polling()
