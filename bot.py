@@ -31,15 +31,19 @@ state.setdefault('notes',{})
 state.setdefault('characters',{})
 state.setdefault('roles',{})
 state.setdefault('rates',{'input':0,'output':0})
+state.setdefault("gpt",{})
+state.setdefault("gpt_history",[])
+state.setdefault("gpt_usage",{"input":0,"output":0})
+state.setdefault("gpt_team",False)
 ROLES={'writer':'نویسنده داستان','director':'کارگردان و طراح سکانس','editor':'تدوینگر و طراح صدا','coder':'برنامه‌نویس','general':'دستیار عمومی'}
 def allowed(u):
     return u.effective_user and u.effective_user.id==OWNER and u.effective_chat.type=="private"
 def menu():
-    return M([[B("➕ افزودن API",callback_data="add"),B("📋 API ها",callback_data="keys")],[B("🟢 تست اتصال",callback_data="test"),B("مکالمه جدید",callback_data="new")],[B("🧠 مدل‌ها",callback_data="models"),B("📊 مصرف",callback_data="usage")],[B("📁 پروژه‌ها",callback_data="projects"),B("🎬 سناریوی ویدیو",callback_data="video")],[B("🧩 مدیریت Skill",callback_data="skills"),B("👥 ایجنت‌ها",callback_data="roles")],[B("🤝 تیم هوش مصنوعی",callback_data="team")],[B("🎭 کاراکترها",callback_data="characters"),B("🧠 حافظه",callback_data="notes")],[B("💰 هزینه",callback_data="cost"),B("📎 تحلیل فایل",callback_data="files")],[B("🖥 وضعیت سرور",callback_data="server"),B("🔄 نسخه جدید",callback_data="version")]])
+    return M([[B("🧠 چت Claude",callback_data="claude_chat"),B("💬 چت GPT",callback_data="gpt_chat")],[B("⚙️ تنظیمات GPT",callback_data="gpt_settings")],[B("➕ افزودن API",callback_data="add"),B("📋 API ها",callback_data="keys")],[B("🟢 تست اتصال",callback_data="test"),B("مکالمه جدید",callback_data="new")],[B("🧠 مدل‌ها",callback_data="models"),B("📊 مصرف",callback_data="usage")],[B("📁 پروژه‌ها",callback_data="projects"),B("🎬 سناریوی ویدیو",callback_data="video")],[B("🧩 مدیریت Skill",callback_data="skills"),B("👥 ایجنت‌ها",callback_data="roles")],[B("🤝 تیم هوش مصنوعی",callback_data="team")],[B("🎭 کاراکترها",callback_data="characters"),B("🧠 حافظه",callback_data="notes")],[B("💰 هزینه",callback_data="cost"),B("📎 تحلیل فایل",callback_data="files")],[B("🖥 وضعیت سرور",callback_data="server"),B("🔄 نسخه جدید",callback_data="version")]])
 async def start(u,c):
     if not allowed(u): return
     c.user_data.clear()
-    await u.message.reply_text("Cloud AI v0.8",reply_markup=menu())
+    await u.message.reply_text("Cloud AI v0.9",reply_markup=menu())
 async def request(messages):
     k=state["apis"][state["active"]]
     async with AsyncAnthropic(base_url=k["url"],auth_token=k["key"],timeout=90,max_retries=0) as client:
@@ -197,6 +201,25 @@ async def with_progress(message, operation, label="در حال دریافت پا
 
 
 
+
+async def gpt_request(messages):
+    k=state["gpt"]
+    if not all(k.get(x) for x in ("url","key","model")):
+        raise RuntimeError("GPT not configured")
+    base=k["url"].rstrip("/")
+    if not base.endswith("/v1"): base+="/v1"
+    async with httpx.AsyncClient(timeout=90,follow_redirects=False) as client:
+        response=await client.post(base+"/chat/completions",headers={"Authorization":"Bearer "+k["key"]},json={"model":k["model"],"messages":messages})
+        response.raise_for_status()
+        data=response.json()
+    usage=data.get("usage") or {}
+    state["gpt_usage"]["input"]+=int(usage.get("prompt_tokens") or 0)
+    state["gpt_usage"]["output"]+=int(usage.get("completion_tokens") or 0)
+    save()
+    answer=data["choices"][0]["message"]["content"]
+    if not isinstance(answer,str) or not answer.strip(): raise RuntimeError("Empty GPT response")
+    return answer
+
 TEAM_STAGES=[
     ("تحلیلگر","Analyze the task, requirements, constraints and produce a practical plan."),
     ("متخصص اجرا","Produce the requested deliverable using the analyst's plan. Do not claim to execute external tools."),
@@ -208,6 +231,7 @@ async def team_run(message,task):
     status={"label":"آماده‌سازی تیم"}
     context=json.dumps(history[-6:],ensure_ascii=False)[-12000:]
     async def run():
+        consulted=False
         for index,(name,instruction) in enumerate(TEAM_STAGES,1):
             status["label"]=f"مرحله {index}/4 — {name}"
             prior="\n\n".join(n+":\n"+v for n,v in outputs)
@@ -218,6 +242,17 @@ async def team_run(message,task):
                     "\nRespond in the user's language.")
             result=await request([{"role":"user","content":prompt}])
             if not result.strip(): raise RuntimeError("پاسخ خالی از "+name)
+            if state["gpt_team"] and state["gpt"].get("key") and not consulted and index<4:
+                decision=await request([{"role":"user","content":"Would independent GPT consultation materially improve this task? Reply ONLY YES or NO. Task: "+task+"\nCurrent work: "+result}])
+                if decision.strip().upper()=="YES":
+                    consulted=True
+                    status["label"]="مشورت "+name+" با GPT"
+                    try:
+                        advice=await gpt_request([{"role":"user","content":"Provide independent specialist advice. Task: "+task+"\nClaude work: "+result}])
+                        outputs.append(("مشورت GPT با "+name,advice))
+                        await message.reply_text("🤝 "+name+" از GPT مشورت گرفت.")
+                    except Exception:
+                        await message.reply_text("⚠️ مشورت GPT ناموفق بود؛ تیم Claude ادامه می‌دهد.")
             outputs.append((name,result))
         return outputs[-1][1]
     return await with_progress(message,run,lambda:status["label"])
@@ -228,7 +263,30 @@ async def buttons(u,c):
     q=u.callback_query
     await q.answer()
     d=q.data
-    if d=="add":
+    if d in ("claude_chat","gpt_chat"):
+        c.user_data.clear()
+        c.user_data["provider"]="gpt" if d=="gpt_chat" else "claude"
+        await q.message.reply_text("حالت چت "+c.user_data["provider"]+" فعال شد.")
+    elif d=="gpt_settings":
+        k=state["gpt"]
+        await q.message.reply_text("مدل GPT: "+k.get("model","تنظیم نشده")+"\nمصرف GPT: "+str(state["gpt_usage"]),reply_markup=M([[B("تنظیم API",callback_data="gpt_setup"),B("تست",callback_data="gpt_test")],[B("مشورت تیم: "+("روشن" if state["gpt_team"] else "خاموش"),callback_data="gpt_toggle")],[B("پاک کردن تاریخچه GPT",callback_data="gpt_clear")]]))
+    elif d=="gpt_setup":
+        c.user_data.clear()
+        c.user_data["gpt_draft"]={}
+        await q.message.reply_text("Base URL سازگار با OpenAI را بفرستید (HTTPS).")
+    elif d=="gpt_toggle":
+        state["gpt_team"]=not state["gpt_team"]; save()
+        await q.message.reply_text("مشورت GPT: "+("روشن" if state["gpt_team"] else "خاموش"))
+    elif d=="gpt_clear":
+        state["gpt_history"].clear(); save()
+        await q.message.reply_text("تاریخچه GPT پاک شد.")
+    elif d=="gpt_test":
+        try:
+            await with_progress(q.message,lambda:gpt_request([{"role":"user","content":"Reply OK"}]),"تست GPT")
+            await q.message.reply_text("اتصال GPT موفق")
+        except Exception as e:
+            await q.message.reply_text("خطای GPT: "+type(e).__name__)
+    elif d=="add":
         c.user_data["draft"]={}
         await q.message.reply_text("نام API را بفرستید. /start برای لغو")
     elif d=="keys":
@@ -343,6 +401,34 @@ async def buttons(u,c):
 async def chat(u,c):
     if not allowed(u): return
     t=u.message.text.strip()
+    if "gpt_draft" in c.user_data:
+        draft=c.user_data["gpt_draft"]
+        if "url" not in draft:
+            p=urlparse(t)
+            if p.scheme!="https" or not p.hostname or p.username or p.password or p.query or p.fragment:
+                return await u.message.reply_text("آدرس HTTPS معتبر وارد کنید")
+            draft["url"]=t
+            return await u.message.reply_text("شناسه دقیق مدل GPT را بفرستید")
+        if "model" not in draft:
+            draft["model"]=t
+            return await u.message.reply_text("کلید API را ارسال کنید. تلگرام محل امن نگهداری کلید نیست.")
+        draft["key"]=t
+        try: await u.message.delete()
+        except Exception: pass
+        state["gpt"]=draft; save()
+        c.user_data.pop("gpt_draft")
+        return await c.bot.send_message(u.effective_chat.id,"API GPT ذخیره شد",reply_markup=menu())
+    if c.user_data.get("provider")=="gpt" and not any(k in c.user_data for k in ("edit","draft","note_mode","character_mode","video")):
+        h=state["gpt_history"]
+        messages=h[-20:]+[{"role":"user","content":t}]
+        try:
+            answer=await with_progress(u.message,lambda:gpt_request(messages),"در حال دریافت پاسخ GPT")
+            h.extend([messages[-1],{"role":"assistant","content":answer}]); del h[:-20]; save()
+            for i in range(0,len(answer),3500): await u.message.reply_text(answer[i:i+3500])
+        except Exception as e:
+            await u.message.reply_text("خطای GPT: "+type(e).__name__)
+        return
+
     if "edit" in c.user_data:
         i,field=c.user_data["edit"]
         if i not in state["apis"]:
